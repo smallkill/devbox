@@ -22,7 +22,7 @@ Embedding 要呼叫 Cloudflare Workers AI REST API,需要一個有 Workers AI �
 把 token(整檔就是 bearer 字串,別加引號 / 換行)放在:
 
 ```
-~/.cf_ingest_token
+~/.config/secrets/cloudflare/ingest_token
 ```
 
 帳號 ID 從環境變數讀(不寫死進 repo),實跑前先設定:
@@ -41,7 +41,7 @@ export CF_ACCOUNT_ID=<你的 Cloudflare account id>
 node ask/scripts/ingest.mjs
 ```
 
-- **有 token**(`~/.cf_ingest_token` 存在):呼叫 Workers AI(每批 ≤ 50 條),
+- **有 token**(`~/.config/secrets/cloudflare/ingest_token` 存在):呼叫 Workers AI(每批 ≤ 50 條),
   輸出 `ask/.cache/vectors.ndjson`,並印出下一步指令。
 - **無 token**:走 **dry-run** —— 不打 API,只把切好的 chunks 寫到
   `ask/.cache/chunks.preview.json` 並印統計(幾檔、幾 chunk、各 source 幾條)。
@@ -66,7 +66,7 @@ cd ask && npx wrangler vectorize upsert resume --file .cache/vectors.ndjson
 - 改了 `resume.ts` 的 intro / traits / skills(記得同步 `ask/seed/about.*.md`)
 - 新增 / 刪除經歷或專案
 
-> `ask/.cache/`(向量、預覽)與 `~/.cf_ingest_token` 都在 `.gitignore`,不會進 git。
+> `ask/.cache/`(向量、預覽)不會進 git(前者在 `.gitignore`,token 檔在 repo 外的 `~/.config/secrets/`)。
 
 ## 測試
 

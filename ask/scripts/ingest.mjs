@@ -275,12 +275,12 @@ async function collectFiles() {
   return files;
 }
 
-/** 讀 token 檔(~/.cf_ingest_token);不存在回 null(→ dry-run)。 */
+/** 讀 token 檔(~/.config/secrets/cloudflare/ingest_token);不存在回 null(→ dry-run)。 */
 async function readToken() {
   const { readFile } = await import("node:fs/promises");
   const os = await import("node:os");
   const path = await import("node:path");
-  const tokenPath = path.join(os.homedir(), ".cf_ingest_token");
+  const tokenPath = path.join(os.homedir(), ".config", "secrets", "cloudflare", "ingest_token");
   try {
     const raw = await readFile(tokenPath, "utf8");
     const token = raw.trim();
@@ -357,7 +357,7 @@ async function main() {
     await writeFile(previewPath, JSON.stringify(preview, null, 2), "utf8");
     console.log(`\n[dry-run] chunks 預覽已寫入:${previewPath}`);
     console.log(
-      "token 缺,已 dry-run;放好 ~/.cf_ingest_token 後重跑可產生 vectors.ndjson",
+      "token 缺,已 dry-run;放好 ~/.config/secrets/cloudflare/ingest_token 後重跑可產生 vectors.ndjson",
     );
     return;
   }
