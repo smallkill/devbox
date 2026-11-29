@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS ask_log (
   lang     TEXT,
   question TEXT,
   answer   TEXT,
-  model    TEXT   -- haiku | llama(舊列 NULL = llama)
+  model    TEXT   -- Workers AI 模型 ID(如 @cf/google/gemma-4-26b-a4b-it);2026-11-29 前舊列:haiku | llama | NULL(=llama)
 );
 -- 既有 DB(2026-10-24 前建立)需先手動執行:ALTER TABLE ask_log ADD COLUMN model TEXT;(prod 已執行)
 CREATE INDEX IF NOT EXISTS idx_ask_log_ts ON ask_log(ts);

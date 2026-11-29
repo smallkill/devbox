@@ -59,6 +59,24 @@ describe("normalizeAnswerStream", () => {
   });
 });
 
+describe("normalizeAnswerStream total deadline", () => {
+  it("keeps streamed text and closes with DONE when upstream stalls past the deadline", async () => {
+    let i = 0;
+    let cancelled = false;
+    const stalled = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (i++ === 0) { c.enqueue(enc.encode(oai("前半"))); return; }
+        return new Promise<void>(() => {}); // 永不再出資料
+      },
+      cancel() { cancelled = true; },
+    });
+    const out = await new Response(await normalizeAnswerStream(stalled, 50)).text();
+    expect(parseSSEAnswer(out)).toBe("前半");
+    expect(out.trimEnd().endsWith("data: [DONE]")).toBe(true);
+    expect(cancelled).toBe(true);
+  });
+});
+
 describe("buildRunInput", () => {
   const msgs = [{ role: "user" as const, content: "q" }];
   it("primary: streaming, capped, thinking disabled", () => {
@@ -105,7 +123,7 @@ describe("openAnswer", () => {
     const ai: AiRunner = {
       run: async (m) => (m === PRIMARY_MODEL ? new Promise(() => {}) : src([ev({ response: "fb" })])),
     };
-    expect((await openAnswer(ai, msgs, undefined, 30)).model).toBe(FALLBACK_MODEL);
+    expect((await openAnswer(ai, msgs, undefined, [30, 30])).model).toBe(FALLBACK_MODEL);
   });
   it("throws when every model fails", async () => {
     const ai: AiRunner = { run: async () => { throw new Error("down"); } };

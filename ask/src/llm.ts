@@ -8,7 +8,9 @@ export const ANSWER_MODELS = [PRIMARY_MODEL, FALLBACK_MODEL] as const;
 export type AnswerModel = (typeof ANSWER_MODELS)[number];
 
 export const ANSWER_MAX_TOKENS = 600;     // 實測最長回答約 370 tokens;硬上限控 neuron 用量
-export const FIRST_TOKEN_TIMEOUT_MS = 12_000; // 等到第一段內容的上限,逾時換下一個模型
+// 等到第一段內容的上限(依模型順序),逾時換下一個;備援給短一點,最壞 ~20s 就回 503。
+export const FIRST_TOKEN_TIMEOUTS_MS: readonly number[] = [12_000, 8_000];
+export const ANSWER_TOTAL_MS = 30_000;    // 整段串流總時限:中途卡住時保留已輸出內容並收尾
 
 export interface ChatMsg { role: "system" | "user" | "assistant"; content: string }
 
@@ -71,11 +73,13 @@ function createParser() {
 /**
  * 先「讀到第一段實際內容」才算成功:串流在出任何文字前就結束/出錯 → throw,
  * 呼叫端可換備援模型(此時回應標頭尚未送出)。之後轉成 `data: {"response":...}` ... `data: [DONE]`;
- * 中途出錯則保留已輸出內容並正常收尾。
+ * 中途出錯或超過總時限(totalMs,從開始讀算起)則保留已輸出內容並正常收尾。
  */
 export async function normalizeAnswerStream(
   body: ReadableStream<Uint8Array>,
+  totalMs = ANSWER_TOTAL_MS,
 ): Promise<ReadableStream<Uint8Array>> {
+  const deadline = Date.now() + totalMs;
   const reader = body.getReader();
   const parser = createParser();
   let first: Uint8Array[] = [];
@@ -103,7 +107,15 @@ export async function normalizeAnswerStream(
       // 一次 pull 必須至少 enqueue 一筆或 close,否則串流會卡住(半截 SSE 行不產生 frame)。
       try {
         for (;;) {
-          const { value, done } = await reader.read();
+          const left = deadline - Date.now();
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          const expired = new Promise<"expired">((res) => {
+            timer = setTimeout(() => res("expired"), Math.max(0, left));
+          });
+          const r = await Promise.race([reader.read(), expired]);
+          if (timer !== null) clearTimeout(timer);
+          if (r === "expired") throw new Error("total_timeout");
+          const { value, done } = r;
           if (done) {
             for (const f of parser.end()) ctl.enqueue(f);
             ctl.enqueue(doneFrame());
@@ -117,6 +129,7 @@ export async function normalizeAnswerStream(
           }
         }
       } catch {
+        reader.cancel().catch(() => {}); // 停掉上游,免得繼續燒 neuron / 卡住 log 分支
         ctl.enqueue(doneFrame());
         ctl.close();
       }
@@ -141,10 +154,11 @@ export async function openAnswer(
   ai: AiRunner,
   messages: ChatMsg[],
   models: readonly AnswerModel[] = ANSWER_MODELS,
-  timeoutMs = FIRST_TOKEN_TIMEOUT_MS,
+  timeoutsMs: readonly number[] = FIRST_TOKEN_TIMEOUTS_MS,
 ): Promise<{ stream: ReadableStream<Uint8Array>; model: AnswerModel }> {
   let lastErr: unknown = new Error("no_model");
-  for (const model of models) {
+  for (const [i, model] of models.entries()) {
+    const timeoutMs = timeoutsMs[Math.min(i, timeoutsMs.length - 1)];
     let timer: ReturnType<typeof setTimeout> | null = null;
     const attempt = (async () => {
       const body = (await ai.run(model, buildRunInput(model, messages))) as ReadableStream<Uint8Array>;
