@@ -1,8 +1,18 @@
 import { describe, it, expect } from "vitest";
-import { openHaikuAnswer, callHaiku, parseHaikuCap, haikuDayKey, HAIKU_MAX_TOKENS } from "./llm";
+import {
+  normalizeAnswerStream,
+  openAnswer,
+  buildRunInput,
+  PRIMARY_MODEL,
+  FALLBACK_MODEL,
+  ANSWER_MAX_TOKENS,
+  type AiRunner,
+} from "./llm";
 import { parseSSEAnswer } from "./rag";
 
-const ev = (o: unknown) => "event: x\ndata: " + JSON.stringify(o) + "\n\n";
+const ev = (o: unknown) => "data: " + JSON.stringify(o) + "\n\n";
+const oai = (content: unknown, reasoning?: string) =>
+  ev({ choices: [{ index: 0, delta: { content, ...(reasoning ? { reasoning_content: reasoning } : {}) } }] });
 const enc = new TextEncoder();
 function src(chunks: string[], errAfter = false): ReadableStream<Uint8Array> {
   let i = 0;
@@ -14,64 +24,91 @@ function src(chunks: string[], errAfter = false): ReadableStream<Uint8Array> {
     },
   });
 }
-async function run(chunks: string[], refusal = "REFUSED", errAfter = false): Promise<string> {
-  const s = await openHaikuAnswer(src(chunks, errAfter), refusal);
+async function run(chunks: string[], errAfter = false): Promise<string> {
+  const s = await normalizeAnswerStream(src(chunks, errAfter));
   return new Response(s).text();
 }
 
-describe("openHaikuAnswer", () => {
-  it("converts text deltas (even split across chunks) into response frames + DONE", async () => {
-    const a = ev({ type: "content_block_delta", delta: { type: "text_delta", text: "你好" } });
-    const b = ev({ type: "content_block_delta", delta: { type: "text_delta", text: "世界" } });
-    const out = await run([a.slice(0, 30), a.slice(30) + b.slice(0, 10), b.slice(10), ev({ type: "message_stop" })]);
+describe("normalizeAnswerStream", () => {
+  it("converts OpenAI-style deltas (split across chunks) into response frames + DONE", async () => {
+    const a = oai("你好");
+    const b = oai("世界");
+    const out = await run([oai(""), a.slice(0, 20), a.slice(20) + b.slice(0, 10), b.slice(10), "data: [DONE]\n\n"]);
     expect(parseSSEAnswer(out)).toBe("你好世界");
     expect(out.trimEnd().endsWith("data: [DONE]")).toBe(true);
   });
-  it("emits refusal text when stop_reason is refusal and nothing was streamed", async () => {
-    const out = await run([ev({ type: "message_delta", delta: { stop_reason: "refusal" } })]);
-    expect(parseSSEAnswer(out)).toBe("REFUSED");
+  it("accepts legacy {response} frames, including numeric tokens", async () => {
+    const out = await run([ev({ response: "西元" }), ev({ response: 2023 }), ev({ response: "年" })]);
+    expect(parseSSEAnswer(out)).toBe("西元2023年");
   });
-  it("throws (so caller can fall back) when stream has no content, e.g. error event", async () => {
-    await expect(run(["data: not-json\n\n", ev({ type: "ping" }), ev({ type: "error", error: { type: "overloaded_error" } })])).rejects.toThrow("haiku_empty");
+  it("drops reasoning_content", async () => {
+    const out = await run([oai(null, "thinking..."), oai("答案")]);
+    expect(parseSSEAnswer(out)).toBe("答案");
+    expect(out).not.toContain("thinking");
+  });
+  it("throws (so caller can fall back) when stream has no content", async () => {
+    await expect(run(["data: not-json\n\n", oai(""), ev({ response: "" }), "data: [DONE]\n\n"])).rejects.toThrow("answer_empty");
   });
   it("throws when source errors before any text", async () => {
-    await expect(run([], "R", true)).rejects.toThrow("boom");
+    await expect(run([], true)).rejects.toThrow("boom");
   });
   it("keeps already-streamed text and ends cleanly if the source errors mid-stream", async () => {
-    const a = ev({ type: "content_block_delta", delta: { type: "text_delta", text: "部分" } });
-    const out = await run([a], "R", true);
+    const out = await run([oai("部分")], true);
     expect(parseSSEAnswer(out)).toBe("部分");
     expect(out.trimEnd().endsWith("data: [DONE]")).toBe(true);
   });
 });
 
-describe("callHaiku", () => {
-  it("sends capped, streaming request with key header and returns body", async () => {
-    let seen: { headers: Record<string, string>; body: Record<string, unknown> } | undefined;
-    const f = (async (_u: string, init: RequestInit) => {
-      seen = { headers: init.headers as Record<string, string>, body: JSON.parse(init.body as string) };
-      return new Response("ok", { status: 200 });
-    }) as unknown as typeof fetch;
-    const body = await callHaiku("k", "sys", [{ role: "user", content: "q" }], f);
-    expect(body).toBeTruthy();
-    expect(seen!.headers["x-api-key"]).toBe("k");
-    expect(seen!.body.max_tokens).toBe(HAIKU_MAX_TOKENS);
-    expect(seen!.body.stream).toBe(true);
-    expect(seen!.body.model).toBe("claude-haiku-5-5");
+describe("buildRunInput", () => {
+  const msgs = [{ role: "user" as const, content: "q" }];
+  it("primary: streaming, capped, thinking disabled", () => {
+    const i = buildRunInput(PRIMARY_MODEL, msgs);
+    expect(i.stream).toBe(true);
+    expect(i.max_completion_tokens).toBe(ANSWER_MAX_TOKENS);
+    expect(i.chat_template_kwargs).toEqual({ enable_thinking: false });
   });
-  it("throws on non-2xx without leaking body", async () => {
-    const f = (async () => new Response("secret detail", { status: 529 })) as unknown as typeof fetch;
-    await expect(callHaiku("k", "s", [], f)).rejects.toThrow("anthropic_529");
+  it("fallback: streaming, capped", () => {
+    const i = buildRunInput(FALLBACK_MODEL, msgs);
+    expect(i.stream).toBe(true);
+    expect(i.max_tokens).toBe(ANSWER_MAX_TOKENS);
   });
 });
 
-describe("cap helpers", () => {
-  it("parses cap with default and zero allowed", () => {
-    expect(parseHaikuCap(undefined)).toBe(300);
-    expect(parseHaikuCap("0")).toBe(0);
-    expect(parseHaikuCap("50")).toBe(50);
-    expect(parseHaikuCap("abc")).toBe(300);
-    expect(parseHaikuCap("-1")).toBe(300);
+describe("openAnswer", () => {
+  const msgs = [{ role: "user" as const, content: "q" }];
+  it("uses primary model when it works", async () => {
+    const calls: string[] = [];
+    const ai: AiRunner = { run: async (m) => { calls.push(m); return src([oai("hi")]); } };
+    const r = await openAnswer(ai, msgs);
+    expect(r.model).toBe(PRIMARY_MODEL);
+    expect(calls).toEqual([PRIMARY_MODEL]);
+    expect(parseSSEAnswer(await new Response(r.stream).text())).toBe("hi");
   });
-  it("day key", () => expect(haikuDayKey("2026-10-24")).toBe("haiku:2026-10-24"));
+  it("falls back when primary throws", async () => {
+    const ai: AiRunner = {
+      run: async (m) => {
+        if (m === PRIMARY_MODEL) throw new Error("4006");
+        return src([ev({ response: "fb" })]);
+      },
+    };
+    const r = await openAnswer(ai, msgs);
+    expect(r.model).toBe(FALLBACK_MODEL);
+    expect(parseSSEAnswer(await new Response(r.stream).text())).toBe("fb");
+  });
+  it("falls back when primary returns an empty stream", async () => {
+    const ai: AiRunner = {
+      run: async (m) => (m === PRIMARY_MODEL ? src(["data: [DONE]\n\n"]) : src([ev({ response: "fb" })])),
+    };
+    expect((await openAnswer(ai, msgs)).model).toBe(FALLBACK_MODEL);
+  });
+  it("falls back when primary times out", async () => {
+    const ai: AiRunner = {
+      run: async (m) => (m === PRIMARY_MODEL ? new Promise(() => {}) : src([ev({ response: "fb" })])),
+    };
+    expect((await openAnswer(ai, msgs, undefined, 30)).model).toBe(FALLBACK_MODEL);
+  });
+  it("throws when every model fails", async () => {
+    const ai: AiRunner = { run: async () => { throw new Error("down"); } };
+    await expect(openAnswer(ai, msgs)).rejects.toThrow("down");
+  });
 });

@@ -14,13 +14,7 @@ import {
   type Turn,
   type AskLogRow,
 } from "./rag";
-import {
-  callHaiku,
-  openHaikuAnswer,
-  haikuDayKey,
-  parseHaikuCap,
-  type AnswerModel,
-} from "./llm";
+import { openAnswer, type AiRunner, type AnswerModel } from "./llm";
 
 // Cloudflare Rate Limiting binding(原生、原子)。
 interface RateLimiter {
@@ -38,9 +32,6 @@ export interface Env {
   // 問答記錄(D1)+ /admin 查看頁密碼(secret)。optional:測試環境不提供。
   DB?: D1Database;
   ADMIN_KEY?: string;
-  // 回答模型 Claude Haiku:secret 未設或超過每日上限/出錯 → 自動退回 Workers AI llama。
-  ANTHROPIC_API_KEY?: string;
-  HAIKU_DAILY_CAP?: string; // [vars];"0" = 強制只用 llama(備援演練/緊急關閉)
 }
 
 const LOG_MAX_ANSWER = 4000;   // 記錄答案截斷長度,控 D1 列大小
@@ -64,7 +55,6 @@ const DAILY_CAP = 250;
 const PER_IP_CAP = 15;
 const MAX_BODY_BYTES = 8192;
 const EMBED_MODEL = "@cf/baai/bge-m3";
-const LLM_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 // 查詢改寫用便宜小模型(只在跟進題跑;成本遠低於主回答模型)。
 const REWRITE_MODEL = "@cf/meta/llama-3.1-8b-instruct";
 
@@ -295,36 +285,16 @@ export default {
       { role: "user" as const, content: user },
     ];
 
-    // 回答模型:先試 Claude Haiku(有 key、未達每日上限),任何失敗退回 Workers AI llama。
-    let stream: ReadableStream | undefined;
-    let model: AnswerModel = "llama";
-    if (env.ANTHROPIC_API_KEY) {
-      try {
-        const hKey = haikuDayKey(date);
-        const hUsed = Number((await env.ASK_KV.get(hKey)) ?? 0);
-        if (hUsed < parseHaikuCap(env.HAIKU_DAILY_CAP)) {
-          // 先計數再呼叫(嘗試即算,失敗也算,避免故障時無限重試燒額度);KV best-effort。
-          await env.ASK_KV.put(hKey, String(hUsed + 1), { expirationTtl: 172800 });
-          const refusal =
-            lang === "zh" ? "這裡只回答與這份履歷相關的問題" : "I only answer questions about this resume";
-          const upstream = await callHaiku(env.ANTHROPIC_API_KEY, system, messages);
-          stream = await openHaikuAnswer(upstream, refusal); // 讀到首段內容才算成功
-          model = "haiku";
-        }
-      } catch (e) {
-        // KV 失敗 / API 錯誤 / 逾時 / 空串流 → 一律退回 llama,網站不壞。
-        console.warn("haiku_fallback", e instanceof Error ? e.message : "error");
-      }
-    }
-    if (!stream) {
-      try {
-        stream = (await env.AI.run(LLM_MODEL, {
-          messages: [{ role: "system", content: system }, ...messages],
-          stream: true,
-        })) as ReadableStream;
-      } catch {
-        return json({ error: "unavailable" }, 503, req);
-      }
+    // 回答模型:全走 Workers AI(主 Gemma 4、備援 Llama 3.3,見 llm.ts);全部失敗 → 503。
+    let stream: ReadableStream;
+    let model: AnswerModel;
+    try {
+      ({ stream, model } = await openAnswer(env.AI as unknown as AiRunner, [
+        { role: "system", content: system },
+        ...messages,
+      ]));
+    } catch {
+      return json({ error: "unavailable" }, 503, req);
     }
 
     // tee:一份回給使用者串流,一份背景讀取以記錄完整答案到 D1(不擋回應)。
